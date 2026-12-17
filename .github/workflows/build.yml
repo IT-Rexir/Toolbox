@@ -72,6 +72,38 @@ jobs:
           echo 'Gradle project files:'
           ls -la "$PROJECT_DIR"
 
+      - name: Fix obsolete AppCompat import
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          MAIN_ACTIVITY="$(find app/src -type f -name MainActivity.kt -print -quit)"
+          if [ -z "$MAIN_ACTIVITY" ]; then
+            echo "ERROR: MainActivity.kt was not found under app/src."
+            find app/src -maxdepth 8 -type f | sort | head -200 || true
+            exit 1
+          fi
+          python3 - "$MAIN_ACTIVITY" <<'PYCODE'
+          from pathlib import Path
+          import re, sys
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          source = re.sub(r"^import androidx\.appcompat\.app\.AppCompatActivity\s*\n", "", source, flags=re.M)
+          source = re.sub(r"\bAppCompatActivity\b", "Activity", source)
+          if not re.search(r"^import android\.app\.Activity\s*$", source, flags=re.M):
+              imports = list(re.finditer(r"^import [^\n]+$", source, flags=re.M))
+              if imports:
+                  pos = imports[-1].end()
+                  source = source[:pos] + "\nimport android.app.Activity" + source[pos:]
+              else:
+                  package = re.search(r"^package [^\n]+\n", source, flags=re.M)
+                  if package:
+                      pos = package.end()
+                      source = source[:pos] + "\nimport android.app.Activity\n" + source[pos:]
+          path.write_text(source)
+          print(f"Patched {path}: removed AppCompat dependency and use platform Activity")
+          PYCODE
+
       - name: Install Android SDK packages
         shell: bash
         run: |
