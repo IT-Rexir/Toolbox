@@ -3,58 +3,89 @@ name: Build REXDEV Toolbox APK
 on:
   workflow_dispatch:
   push:
-    branches: [ "main", "master" ]
+    branches: [ main, master ]
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "8.9"
+          gradle-version: '8.9'
+
+      # The repository currently contains the Android project as a ZIP.
+      # Extract it when no Gradle settings file exists at checkout root.
+      - name: Locate or extract Android project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find_settings() {
+            find "$1" -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts -o -name settings.gradle.dcl \) \
+              -not -path '*/.gradle/*' -print -quit 2>/dev/null || true
+          }
+
+          SETTINGS_FILE="$(find_settings "$GITHUB_WORKSPACE")"
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            shopt -s nullglob
+            ARCHIVES=("$GITHUB_WORKSPACE"/*.zip)
+            if [ ${#ARCHIVES[@]} -eq 0 ]; then
+              echo 'ERROR: No Gradle project and no root-level ZIP archive found.'
+              echo 'Repository files:'
+              find "$GITHUB_WORKSPACE" -maxdepth 5 -type f | sort | head -300
+              exit 1
+            fi
+
+            EXTRACT_ROOT="$RUNNER_TEMP/rexdev-project"
+            mkdir -p "$EXTRACT_ROOT"
+            for ARCHIVE in "${ARCHIVES[@]}"; do
+              echo "Extracting: $ARCHIVE"
+              unzip -o "$ARCHIVE" -d "$EXTRACT_ROOT"
+            done
+
+            SETTINGS_FILE="$(find_settings "$EXTRACT_ROOT")"
+          fi
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo 'ERROR: ZIP extraction completed, but no Gradle settings file was found.'
+            echo 'Extracted files:'
+            find "$RUNNER_TEMP/rexdev-project" -maxdepth 6 -type f | sort | head -300 || true
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Using Android project directory: $PROJECT_DIR"
+          echo 'Gradle project files:'
+          ls -la "$PROJECT_DIR"
 
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | head -n 1)"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
           if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager was not found under ANDROID_HOME=$ANDROID_HOME"
+            echo "ERROR: sdkmanager not found under ANDROID_HOME=$ANDROID_HOME"
             exit 1
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           "$SDKMANAGER" --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Locate Android Gradle project
-        id: project
-        shell: bash
-        run: |
-          set -euo pipefail
-          SETTINGS_FILE="$(find . -type f \
-            \( -name settings.gradle -o -name settings.gradle.kts -o -name settings.gradle.dcl \) \
-            -not -path '*/.gradle/*' -print -quit)"
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: No Gradle settings file found in the checked-out repository."
-            echo "Repository contents:"
-            find . -maxdepth 4 -type f | sort | head -200
-            exit 1
-          fi
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Using Android project directory: $PROJECT_DIR"
+            'platform-tools' \
+            'platforms;android-35' \
+            'build-tools;35.0.0'
 
       - name: Build debug APK
         working-directory: ${{ steps.project.outputs.project_dir }}
