@@ -1,133 +1,210 @@
-name: Build REXDEV Toolbox APK
-
+name: TKKN6 Build 6.1 — Game Chat + Offline Sync
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
-
+permissions:
+  contents: read
+env:
+  PPSSPP_REF: 442466999f464f384519083d84d3ed9f5cd5eb3f
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
-      - name: Checkout repository
+      - name: Checkout TKKN6 repository
         uses: actions/checkout@v4
-
-      - name: Set up JDK 17
+        with:
+          path: tkkn6
+      - name: Find and validate TKKN6 source
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/tkkn6"
+          PROJECT=""
+          if [ -f "$ROOT/integration/tkkn6-ppsspp.patch" ]; then PROJECT="$ROOT"; fi
+          if [ -z "$PROJECT" ]; then
+            mkdir -p "$RUNNER_TEMP/tkkn6-extract"
+            ZIP=$(find "$ROOT" -maxdepth 2 -type f -iname '*.zip' -print -quit)
+            [ -n "$ZIP" ] || { echo "::error::No TKKN6 source ZIP or extracted project found"; exit 1; }
+            unzip -q "$ZIP" -d "$RUNNER_TEMP/tkkn6-extract"
+            PATCH=$(find "$RUNNER_TEMP/tkkn6-extract" -type f -path '*/integration/tkkn6-ppsspp.patch' -print -quit)
+            [ -n "$PATCH" ] || { echo "::error::Integration patch missing from source archive"; exit 1; }
+            PROJECT="$(dirname "$(dirname "$PATCH")")"
+          fi
+          for f in integration/tkkn6-ppsspp.patch integration/java/TKKN6Activity.java integration/java/TKKN6WebBridge.java integration/java/TKKN6CloudSync.java integration/java/TKKN6Storage.java integration/java/TKKN6GameData.java index.html login.html register.html reset-password.html confirmemail.html dashboard.html admin.html js/supabase.js js/login.js js/register.js js/reset-password.js js/confirmemail.js js/dashboard.js supabase/schema.sql; do
+            [ -f "$PROJECT/$f" ] || { echo "::error::Missing $f"; exit 1; }
+          done
+          echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
+      - name: Checkout pinned PPSSPP source
+        uses: actions/checkout@v4
+        with:
+          repository: hrydgard/ppsspp
+          ref: ${{ env.PPSSPP_REF }}
+          submodules: recursive
+          fetch-depth: 0
+          path: ppsspp
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      # The repository currently contains the Android project as a ZIP.
-      # Extract it when no Gradle settings file exists at checkout root.
-      - name: Locate or extract Android project
-        id: project
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          find_settings() {
-            find "$1" -type f \
-              \( -name settings.gradle -o -name settings.gradle.kts -o -name settings.gradle.dcl \) \
-              -not -path '*/.gradle/*' -print -quit 2>/dev/null || true
-          }
-
-          SETTINGS_FILE="$(find_settings "$GITHUB_WORKSPACE")"
-
-          if [ -z "$SETTINGS_FILE" ]; then
-            shopt -s nullglob
-            ARCHIVES=("$GITHUB_WORKSPACE"/*.zip)
-            if [ ${#ARCHIVES[@]} -eq 0 ]; then
-              echo 'ERROR: No Gradle project and no root-level ZIP archive found.'
-              echo 'Repository files:'
-              find "$GITHUB_WORKSPACE" -maxdepth 5 -type f | sort | head -300
-              exit 1
-            fi
-
-            EXTRACT_ROOT="$RUNNER_TEMP/rexdev-project"
-            mkdir -p "$EXTRACT_ROOT"
-            for ARCHIVE in "${ARCHIVES[@]}"; do
-              echo "Extracting: $ARCHIVE"
-              unzip -o "$ARCHIVE" -d "$EXTRACT_ROOT"
-            done
-
-            SETTINGS_FILE="$(find_settings "$EXTRACT_ROOT")"
-          fi
-
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo 'ERROR: ZIP extraction completed, but no Gradle settings file was found.'
-            echo 'Extracted files:'
-            find "$RUNNER_TEMP/rexdev-project" -maxdepth 6 -type f | sort | head -300 || true
-            exit 1
-          fi
-
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Using Android project directory: $PROJECT_DIR"
-          echo 'Gradle project files:'
-          ls -la "$PROJECT_DIR"
-
-      - name: Fix obsolete AppCompat import
-        working-directory: ${{ steps.project.outputs.project_dir }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          MAIN_ACTIVITY="$(find app/src -type f -name MainActivity.kt -print -quit)"
-          if [ -z "$MAIN_ACTIVITY" ]; then
-            echo "ERROR: MainActivity.kt was not found under app/src."
-            find app/src -maxdepth 8 -type f | sort | head -200 || true
-            exit 1
-          fi
-          python3 - "$MAIN_ACTIVITY" <<'PYCODE'
-          from pathlib import Path
-          import re, sys
-          path = Path(sys.argv[1])
-          source = path.read_text()
-          source = re.sub(r"^import androidx\.appcompat\.app\.AppCompatActivity\s*\n", "", source, flags=re.M)
-          source = re.sub(r"\bAppCompatActivity\b", "Activity", source)
-          if not re.search(r"^import android\.app\.Activity\s*$", source, flags=re.M):
-              imports = list(re.finditer(r"^import [^\n]+$", source, flags=re.M))
-              if imports:
-                  pos = imports[-1].end()
-                  source = source[:pos] + "\nimport android.app.Activity" + source[pos:]
-              else:
-                  package = re.search(r"^package [^\n]+\n", source, flags=re.M)
-                  if package:
-                      pos = package.end()
-                      source = source[:pos] + "\nimport android.app.Activity\n" + source[pos:]
-          path.write_text(source)
-          print(f"Patched {path}: removed AppCompat dependency and use platform Activity")
-          PYCODE
-
+          java-version: '21'
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit)"
-          if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found under ANDROID_HOME=$ANDROID_HOME"
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install \
-            'platform-tools' \
-            'platforms;android-35' \
-            'build-tools;35.0.0'
-
-      - name: Build debug APK
-        working-directory: ${{ steps.project.outputs.project_dir }}
-        run: gradle --no-daemon :app:assembleDebug
-
+          SDKM=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)
+          [ -x "$SDKM" ] || { echo "::error::sdkmanager not found"; exit 1; }
+          yes | "$SDKM" --licenses >/dev/null || true
+          NDK=$(grep -hoE 'ndkVersion[[:space:]]*=[[:space:]]*"[0-9.]+"' ppsspp/android/build.gradle.kts | head -n1 | sed -E 's/.*"([0-9.]+)"/\1/')
+          [ -n "$NDK" ] || { echo "::error::Could not detect PPSSPP NDK version"; exit 1; }
+          "$SDKM" --install platform-tools "cmake;3.22.1" "ndk;$NDK"
+      - name: Check and apply PPSSPP integration patch
+        working-directory: ppsspp
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The upstream patch contains a stale AndroidManifest hunk. Remove only that hunk;
+          # apply all remaining integration changes, then configure TKKN6Activity intent filter below.
+          python3 - "$PROJECT/integration/tkkn6-ppsspp.patch" "$RUNNER_TEMP/tkkn6-integration.patch" <<'PYFIX'
+          import re,sys
+          text=open(sys.argv[1],encoding="utf-8").read()
+          # Drop the manifest hunk that targets obsolete line 112 (ShortcutActivity context).
+          lines=text.splitlines(True); out=[]; i=0; dropping=False
+          while i < len(lines):
+              line=lines[i]
+              if line.startswith("@@") and "112" in line and "@@" in line:
+                  i += 1
+                  while i < len(lines) and not lines[i].startswith(("@@", "diff --git ")): i += 1
+                  continue
+              out.append(line); i += 1
+          open(sys.argv[2],"w",encoding="utf-8").writelines(out)
+          PYFIX
+          git apply --check --ignore-whitespace "$RUNNER_TEMP/tkkn6-integration.patch"
+          git apply --ignore-whitespace "$RUNNER_TEMP/tkkn6-integration.patch"
+          python3 - <<'PYMANIFEST'
+          import re
+          from pathlib import Path
+          candidates = [Path('android/AndroidManifest.xml'), Path('ppsspp/android/AndroidManifest.xml')]
+          manifest = next((candidate for candidate in candidates if candidate.is_file()), None)
+          if manifest is None:
+              raise SystemExit('AndroidManifest.xml not found; checked: ' + ', '.join(map(str, candidates)))
+          p = str(manifest)
+          s = manifest.read_text(encoding='utf-8')
+          m = re.search(r'<activity\b[^>]*android:name="[^"]*TKKN6Activity"[^>]*>', s)
+          if not m:
+              raise SystemExit('TKKN6Activity activity declaration not found')
+          end = s.find('</activity>', m.end())
+          if end < 0:
+              raise SystemExit('TKKN6Activity closing tag not found')
+          activity = s[m.start():end]
+          if 'android:scheme="tkkn6"' not in activity:
+              activity += '\n            <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.DEFAULT"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="tkkn6" android:host="auth"/></intent-filter>'
+              s = s[:m.start()] + activity + s[end:]
+          app = re.search(r'<application\b[^>]*>', s, re.S)
+          if not app:
+              raise SystemExit('Android application tag not found')
+          tag = app.group(0)
+          for attr, value in [('android:icon', '@mipmap/tkkn6_icon'), ('android:roundIcon', '@mipmap/tkkn6_icon'), ('android:label', '@string/app_name')]:
+              if re.search(r'\b' + attr + r'=', tag):
+                  tag = re.sub(r'\b' + attr + r'="[^"]*"', attr + '="' + value + '"', tag, count=1)
+              else:
+                  tag = tag[:-1] + ' ' + attr + '="' + value + '">'
+          s = s[:app.start()] + tag + s[app.end():]
+          manifest.write_text(s, encoding='utf-8')
+          print(f'Configured Android manifest: {manifest}')
+          PYMANIFEST
+      - name: Copy TKKN6 native and web assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          J=ppsspp/android/src/org/ppsspp/ppsspp
+          mkdir -p "$J"
+          cp "$PROJECT"/integration/java/*.java "$J/"
+          mkdir -p ppsspp/android/tkkn6/res
+          cp -r "$PROJECT"/integration/android-res/. ppsspp/android/tkkn6/res/
+          D=ppsspp/android/tkkn6/assets/tkkn6
+          mkdir -p "$D"
+          cp "$PROJECT"/{index,login,register,reset-password,confirmemail,dashboard,admin}.html "$D/"
+          cp -r "$PROJECT"/{css,js,assets} "$D/"
+          mkdir -p "$D/js/vendor"
+          curl -fsSL --retry 3 https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js -o "$D/js/vendor/supabase.js"
+      - name: Verify public Supabase configuration
+        shell: python
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          import json, os, re
+          from pathlib import Path
+          p=Path('ppsspp/android/tkkn6/assets/tkkn6/js/supabase.js')
+          s=p.read_text()
+          url=os.getenv('SUPABASE_URL','').strip(); key=os.getenv('SUPABASE_ANON_KEY','').strip()
+          if bool(url) != bool(key): raise SystemExit('Set BOTH SUPABASE_URL and SUPABASE_ANON_KEY secrets, or neither.')
+          if url and key:
+            s,n1=re.subn(r'(export\s+const\s+SUPABASE_URL\s*=\s*)"[^"]*"',lambda m:m.group(1)+json.dumps(url),s,count=1)
+            s,n2=re.subn(r'(export\s+const\s+SUPABASE_ANON_KEY\s*=\s*)"[^"]*"',lambda m:m.group(1)+json.dumps(key),s,count=1)
+            if n1!=1 or n2!=1: raise SystemExit('Could not inject Supabase public configuration')
+            p.write_text(s)
+          u=re.search(r'export\s+const\s+SUPABASE_URL\s*=\s*"([^"]+)"',s)
+          k=re.search(r'export\s+const\s+SUPABASE_ANON_KEY\s*=\s*"([^"]+)"',s)
+          if not u or not u.group(1).startswith('https://') or '.supabase.co' not in u.group(1): raise SystemExit('Invalid Supabase URL')
+          if not k or not k.group(1) or 'YOUR-' in k.group(1) or 'service_role' in k.group(1).lower(): raise SystemExit('Missing/unsafe Supabase public key')
+          print('Supabase public configuration verified; values are not printed.')
+      - name: Configure Android manifest and Gradle
+        shell: python
+        run: |
+          import os,re
+          p='ppsspp/android/AndroidManifest.xml'; s=open(p).read()
+          if 'android.permission.ACCESS_FINE_LOCATION' not in s:
+            s,n=re.subn(r'(?m)^([ \t]*)<application\b',lambda m:m.group(1)+'<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n'+m.group(1)+'<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n'+m.group(0),s,count=1)
+            if n!=1: raise SystemExit('Could not add location permissions')
+          if 'android.permission.MANAGE_EXTERNAL_STORAGE' not in s:
+            s,n=re.subn(r'(?m)^([ \t]*)<application\b',lambda m:m.group(1)+'<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />\n'+m.group(0),s,count=1)
+            if n!=1: raise SystemExit('Could not add storage permission')
+          open(p,'w').write(s)
+          p='ppsspp/android/AndroidManifest.xml'; s=open(p).read()
+          if 'TKKN6SyncJob' not in s:
+            perms=''.join('<uses-permission android:name="android.permission.%s" />\n'%n for n in ('ACCESS_NETWORK_STATE','RECEIVE_BOOT_COMPLETED') if 'permission.'+n not in s)
+            s=s.replace('<application',perms+'<application',1)
+            s=s.replace('</application>','<service android:name="org.ppsspp.ppsspp.TKKN6SyncJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="false" />\n</application>',1)
+            open(p,'w').write(s)
+          p='ppsspp/settings.gradle.kts'; s=open(p).read(); s=re.sub(r'plugins\s*\{[^}]*foojay-resolver-convention[^}]*\}\s*','',s); open(p,'w').write(s)
+          p='ppsspp/gradle/gradle-daemon-jvm.properties'
+          if os.path.exists(p): os.remove(p)
+      - name: Build combined APK
+        working-directory: ppsspp
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace :android:assembleTkkn6Release -PANDROID_VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER)) -PANDROID_VERSION_NAME="1.0.${GITHUB_RUN_NUMBER}-tkkn6" 2>&1 | tee "$RUNNER_TEMP/gradle.log"
+      - name: Verify APK contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK=$(find ppsspp/android/build/outputs/apk -type f -name '*.apk' | head -n1)
+          [ -n "$APK" ] || { echo "::error::APK was not generated"; exit 1; }
+          unzip -l "$APK" > "$RUNNER_TEMP/apk-list.txt"
+          for f in lib/arm64-v8a/libppsspp_jni.so assets/tkkn6/login.html assets/tkkn6/reset-password.html assets/tkkn6/confirmemail.html assets/tkkn6/js/supabase.js assets/tkkn6/js/reset-password.js assets/tkkn6/js/confirmemail.js assets/tkkn6/dashboard.html assets/tkkn6/admin.html assets/tkkn6/css/style.css assets/tkkn6/js/login.js; do grep -Fq "$f" "$RUNNER_TEMP/apk-list.txt" || { echo "::error::APK missing $f"; exit 1; }; done
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: REXDEV-Toolbox-debug
-          path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          name: TKKN6-Build-6.1-PPSSPP
+          path: ppsspp/android/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 14
-          
+      - name: Build failure summary
+        if: failure()
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/gradle.log" ]; then
+            { echo '### TKKN6 Gradle failure'; echo '```'; grep -E 'error:|^e: |FAILED|What went wrong|AAPT' "$RUNNER_TEMP/gradle.log" | head -n 80 || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Gradle log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-log
+          path: ${{ runner.temp }}/gradle.log
+          if-no-files-found: ignore
+          retention-days: 7
