@@ -20,17 +20,29 @@ jobs:
           set -euo pipefail
           ROOT="$GITHUB_WORKSPACE/tkkn6"
           PROJECT=""
-          if [ -f "$ROOT/integration/tkkn6-ppsspp.patch" ]; then PROJECT="$ROOT"; fi
+          MARK="integration/java/TKKN6ChatOverlay.java"
+          if [ -f "$ROOT/$MARK" ]; then PROJECT="$ROOT"; fi
+          if [ -z "$PROJECT" ] && [ -f "$ROOT/tkkn6_supabase/$MARK" ]; then PROJECT="$ROOT/tkkn6_supabase"; fi
           if [ -z "$PROJECT" ]; then
-            mkdir -p "$RUNNER_TEMP/tkkn6-extract"
-            ZIP=$(find "$ROOT" -maxdepth 2 -type f -iname '*.zip' -print -quit)
-            [ -n "$ZIP" ] || { echo "::error::No TKKN6 source ZIP or extracted project found"; exit 1; }
-            unzip -q "$ZIP" -d "$RUNNER_TEMP/tkkn6-extract"
-            PATCH=$(find "$RUNNER_TEMP/tkkn6-extract" -type f -path '*/integration/tkkn6-ppsspp.patch' -print -quit)
-            [ -n "$PATCH" ] || { echo "::error::Integration patch missing from source archive"; exit 1; }
-            PROJECT="$(dirname "$(dirname "$PATCH")")"
+            # Check every ZIP (highest build number first) and use the one that holds Build 6.1.
+            while IFS= read -r ZIP; do
+              if unzip -Z1 "$ZIP" "*$MARK" >/dev/null 2>&1; then
+                echo "Using source ZIP: $ZIP"
+                mkdir -p "$RUNNER_TEMP/tkkn6-extract"
+                unzip -oq "$ZIP" -d "$RUNNER_TEMP/tkkn6-extract"
+                FOUND=$(find "$RUNNER_TEMP/tkkn6-extract" -type f -path "*/$MARK" -print -quit)
+                PROJECT="${FOUND%/$MARK}"
+                break
+              fi
+              echo "Skipping (not Build 6.1): $ZIP"
+            done < <(find "$ROOT" -type f -iname '*.zip' -not -path '*/.git/*' | sort -rV)
           fi
-          for f in integration/tkkn6-ppsspp.patch integration/java/TKKN6Activity.java integration/java/TKKN6WebBridge.java integration/java/TKKN6CloudSync.java integration/java/TKKN6Storage.java integration/java/TKKN6GameData.java index.html login.html register.html reset-password.html confirmemail.html dashboard.html admin.html js/supabase.js js/login.js js/register.js js/reset-password.js js/confirmemail.js js/dashboard.js supabase/schema.sql; do
+          if [ -z "$PROJECT" ]; then
+            echo "Files in the repository:"; find "$ROOT" -maxdepth 2 -not -path '*/.git*'
+            echo "::error::Build 6.1 source not found. Upload TKKN6_BUILD61_GAME_CHAT.zip to the repository."
+            exit 1
+          fi
+          for f in integration/tkkn6-ppsspp.patch integration/java/TKKN6Activity.java integration/java/TKKN6WebBridge.java integration/java/TKKN6CloudSync.java integration/java/TKKN6Storage.java integration/java/TKKN6GameData.java integration/java/TKKN6SyncJob.java integration/java/TKKN6Net.java integration/java/TKKN6ChatOverlay.java assets/chat-overlay.html js/chat-overlay.js js/feedback.js index.html login.html register.html reset-password.html confirmemail.html dashboard.html admin.html js/supabase.js js/login.js js/register.js js/reset-password.js js/confirmemail.js js/dashboard.js supabase/schema.sql; do
             [ -f "$PROJECT/$f" ] || { echo "::error::Missing $f"; exit 1; }
           done
           echo "PROJECT=$PROJECT" >> "$GITHUB_ENV"
